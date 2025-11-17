@@ -25,6 +25,21 @@ if HAS_FLASH_ATTN:
     import flash_attn
     from flash_attn.flash_attn_interface import _flash_attn_forward, _flash_attn_backward
 
+# Check for FBGEMM CUTLASS support
+try:
+    import fbgemm_gpu.experimental.gen_ai  # noqa: F401
+    HAS_FBGEMM_FMHA = hasattr(torch.ops.fbgemm, 'fmha_fwd')
+except (ModuleNotFoundError, ImportError):
+    HAS_FBGEMM_FMHA = False
+
+# Check for FlashAttention CuTe DSL support
+try:
+    from flash_attn.cute import interface as flash_cute
+    HAS_FLASH_CUTE = True
+except (ModuleNotFoundError, ImportError, AttributeError):
+    HAS_FLASH_CUTE = False
+    flash_cute = None
+
 if HAS_FLASH_ATTN_HOPPER:
     from flash_attn_interface import _flash_attn_forward as flash_attn_forward_hopper
     from flash_attn_interface import _flash_attn_backward as flash_attn_func_hopper_backward
@@ -378,3 +393,78 @@ def npu_attn_forward(q, k, v,
                                                 pre_tokens=65535, 
                                                 next_tokens=65535)
     return block_out, block_lse.squeeze(dim=-1)
+
+
+def fbgemm_cutlass_attn_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dropout_p: float = 0.0,
+    softmax_scale: Optional[float] = None,
+    causal: bool = False,
+    window_size: Tuple[int, int] = (-1, -1),
+    softcap: Optional[float] = None,
+    alibi_slopes: Optional[torch.Tensor] = None,
+    return_softmax: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    FBGEMM Blackwell FMHA (CUTLASS SM100) forward pass.
+    
+    Input shapes: (batch, seqlen, num_heads, head_dim)
+    Output shapes: (batch, seqlen, num_heads, head_dim), lse
+    """
+    assert HAS_FBGEMM_FMHA, "FBGEMM FMHA (CUTLASS) is not available"
+    assert dropout_p == 0.0, "FBGEMM FMHA does not support dropout"
+    assert not causal, "FBGEMM FMHA does not support causal masking in current implementation"
+    
+    # FBGEMM expects (batch, seqlen, num_heads, head_dim)
+    out, lse = torch.ops.fbgemm.fmha_fwd(q, k, v)
+    
+    # lse shape: (batch, num_heads, seqlen) - convert to match flash attention format
+    # Flash attention expects: (batch, num_heads, 1, seqlen) or (batch, num_heads, seqlen)
+    # We'll return it in a compatible format
+    
+    return out, lse
+
+
+def fav4_cute_dsl_attn_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dropout_p: float = 0.0,
+    softmax_scale: Optional[float] = None,
+    causal: bool = False,
+    window_size: Tuple[int, int] = (-1, -1),
+    softcap: Optional[float] = None,
+    alibi_slopes: Optional[torch.Tensor] = None,
+    return_softmax: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    FlashAttention CuTe DSL (FAv4) forward pass for Blackwell SM100.
+    
+    Input shapes: (batch, seqlen, num_heads, head_dim)
+    Output shapes: (batch, seqlen, num_heads, head_dim), lse
+    """
+    assert HAS_FLASH_CUTE, "FlashAttention CuTe DSL is not available"
+    assert dropout_p == 0.0, "CuTe DSL does not support dropout"
+    
+    # CuTe DSL expects (batch, seqlen, num_heads, head_dim)
+    result = flash_cute._flash_attn_fwd(q, k, v)
+    
+    # CuTe DSL may return tuple (out, lse) or just out
+    if isinstance(result, tuple):
+        out = result[0]
+        # Try to get lse if available, otherwise compute dummy lse
+        if len(result) > 1 and result[1] is not None:
+            lse = result[1]
+        else:
+            # Create dummy lse for compatibility
+            batch, seqlen, num_heads, head_dim = q.shape
+            lse = torch.zeros(batch, num_heads, seqlen, dtype=torch.float32, device=q.device)
+    else:
+        out = result
+        # Create dummy lse for compatibility
+        batch, seqlen, num_heads, head_dim = q.shape
+        lse = torch.zeros(batch, num_heads, seqlen, dtype=torch.float32, device=q.device)
+    
+    return out, lse

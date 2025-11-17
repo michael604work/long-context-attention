@@ -49,6 +49,8 @@ class AttnType(Enum):
     SAGE_FP8_SM90 = "sage_fp8_sm90"
     SPARSE_SAGE = "sparse_sage"
     NPU = 'npu'
+    FBGEMM_CUTLASS = "fbgemm_cutlass"
+    FAV4_CUTE_DSL = "fav4_cute_dsl"
 
     @classmethod
     def from_string(cls, s: str):
@@ -250,6 +252,24 @@ def select_flash_attn_impl(
             raise ImportError("torch_npu is not available!")
         else:
             return npu_fused_infer_attention_score
+    
+    elif impl_type == AttnType.FBGEMM_CUTLASS:
+        from .attention import fbgemm_cutlass_attn_forward, HAS_FBGEMM_FMHA
+        if not HAS_FBGEMM_FMHA:
+            raise ImportError("FBGEMM FMHA (CUTLASS SM100) is not available!")
+        if stage == "fwd-only":
+            return fbgemm_cutlass_attn_forward
+        else:
+            raise ValueError(f"FBGEMM CUTLASS only supports fwd-only stage, got: {stage}")
+    
+    elif impl_type == AttnType.FAV4_CUTE_DSL:
+        from .attention import fav4_cute_dsl_attn_forward, HAS_FLASH_CUTE
+        if not HAS_FLASH_CUTE:
+            raise ImportError("FlashAttention CuTe DSL (FAv4) is not available!")
+        if stage == "fwd-only":
+            return fav4_cute_dsl_attn_forward
+        else:
+            raise ValueError(f"FAv4 CuTe DSL only supports fwd-only stage, got: {stage}")
             
     elif attn_processor is not None:
         return attn_processor
